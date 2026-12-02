@@ -1,4 +1,4 @@
-import { Plugin, TFile, WorkspaceLeaf, MarkdownView, debounce, type Debouncer } from 'obsidian';
+import { Plugin, TFile, WorkspaceLeaf, MarkdownView, Notice, debounce, type Debouncer } from 'obsidian';
 import { LANoteSettingTab } from './settings/SettingsTab';
 import { type LANoteSettings, type HostedRoom, type JoinedRoom, loadSettings, saveSettings } from './lib/settingsStore';
 import type { ConnectionStatus, RoomRuntime, SyncSession } from './lib/types';
@@ -17,6 +17,7 @@ import { toggleSimulator } from './collab/simulator';
 import { cleanupAndMergeConflicts } from './sync/conflictMerge';
 import { clampSyncIntervalSeconds } from './sync/syncInterval';
 import { consumeSyncDrivenDeletion } from './lib/vaultFs';
+import { getPluginSafetyWarnings } from './lib/pluginSafety';
 
 export default class LANotePlugin extends Plugin {
   settings!: LANoteSettings;
@@ -79,6 +80,11 @@ export default class LANotePlugin extends Plugin {
 
     this.settingsTab = new LANoteSettingTab(this.app, this);
     this.addSettingTab(this.settingsTab);
+    this.app.workspace.onLayoutReady(() => {
+      if (this.getActiveRoomPluginWarnings().length > 0) {
+        new Notice('LANote found plugin settings to review for active rooms. See Settings → LANote for details.', 12000);
+      }
+    });
 
     // Listen to file opens. active-leaf-change is Obsidian's authoritative
     // "this transition just happened and settled" signal -- unlike
@@ -203,6 +209,14 @@ export default class LANotePlugin extends Plugin {
 
   public async joinRoom(roomSecret: string, sharedFolder: string): Promise<JoinedRoom> {
     return joinRoom(this, roomSecret, sharedFolder);
+  }
+
+  public getActiveRoomPluginWarnings(): string[] {
+    const activeRooms = [
+      ...this.settings.hostedRooms.filter(room => room.sharingActive),
+      ...this.settings.joinedRooms,
+    ];
+    return getPluginSafetyWarnings(this.app, activeRooms.map(room => room.sharedFolder));
   }
 
   public async leaveRoom(localRoomId: string): Promise<void> {

@@ -1,6 +1,7 @@
 import { App, Modal, Notice, Setting, TextComponent, TFolder, FuzzySuggestModal } from 'obsidian';
 import type LANotePlugin from '../main';
 import { isFolderEmpty } from '../lib/vaultFs';
+import { getPluginSafetyWarnings } from '../lib/pluginSafety';
 
 // ─────────────────────────────────────────────────────────────────
 // FOLDER PICKER
@@ -158,13 +159,24 @@ export class JoinRoomModal extends Modal {
     }
 
     const exists = await this.app.vault.adapter.exists(this.destFolder);
-    if (exists && !(await isFolderEmpty(this.app, this.destFolder))) {
+    const hasFiles = exists && !(await isFolderEmpty(this.app, this.destFolder));
+    const warnings = getPluginSafetyWarnings(this.app, [this.destFolder]);
+    if (hasFiles || warnings.length > 0) {
+      const details: string[] = [];
+      if (hasFiles) {
+        details.push(`Joining will share the existing files in "${this.destFolder}" with everyone in the room. People may retain copies after you leave.`);
+      }
+      if (warnings.length > 0) {
+        details.push('Synced notes and files can cause other Obsidian plugins to run code on this device.');
+      }
+      const destination = this.destFolder;
       new ConfirmModal(this.app, {
-        title: 'Destination folder is not empty',
-        body: `"${this.destFolder}" already contains files. Joining will merge its existing contents into the room and share them with everyone else in it. This can't be undone from here!! Leaving the room afterward will not un-share what was already synced.`,
+        title: warnings.length > 0 ? 'Review plugin settings before joining' : 'Destination folder is not empty',
+        body: details.join(' '),
+        items: warnings,
         confirmText: 'Join anyway',
         warning: true,
-        onConfirm: () => this.performJoin(),
+        onConfirm: () => this.performJoin(destination),
       }).open();
       return;
     }
@@ -172,10 +184,10 @@ export class JoinRoomModal extends Modal {
     await this.performJoin();
   }
 
-  private async performJoin(): Promise<void> {
+  private async performJoin(destination = this.destFolder): Promise<void> {
     let room;
     try {
-      room = await this.plugin.joinRoom(this.roomCode, this.destFolder);
+      room = await this.plugin.joinRoom(this.roomCode, destination);
     } catch (e: any) {
       new Notice(e.message || String(e));
       return;

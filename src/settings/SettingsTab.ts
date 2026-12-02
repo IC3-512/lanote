@@ -34,6 +34,14 @@ export class LANoteSettingTab extends PluginSettingTab {
       text: 'Real-time collaborative editing over your local network, with a zero-knowledge server.',
     });
 
+    const warnings = this.plugin.getActiveRoomPluginWarnings();
+    if (warnings.length > 0) {
+      const banner = containerEl.createDiv({ cls: 'lanote-banner' });
+      banner.createEl('strong', { text: 'Review plugin settings for active rooms' });
+      const list = banner.createEl('ul');
+      for (const warning of warnings) list.createEl('li', { text: warning });
+    }
+
     const hasAnyRoom = this.plugin.settings.hostedRooms.length > 0 || this.plugin.settings.joinedRooms.length > 0;
     if (!hasAnyRoom) {
       const banner = containerEl.createDiv({ cls: 'lanote-banner' });

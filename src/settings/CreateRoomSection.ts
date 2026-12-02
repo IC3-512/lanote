@@ -5,6 +5,7 @@ import { syncRoom } from '../room/roomLookup';
 import { renderRoomListItem, type RoomListItemAction, type RoomListItemHandle } from './RoomListItem';
 import { getRoomPeers } from './roomPeers';
 import { ConfirmModal, NewRoomModal } from './modals';
+import { getPluginSafetyWarnings } from '../lib/pluginSafety';
 
 /** Renders the Create Room section and returns one peer-list handle per hosted room, in settings order, for the live peer-refresh loop. */
 export function renderCreateRoomSection(containerEl: HTMLElement, plugin: LANotePlugin, rerender: () => void): RoomListItemHandle[] {
@@ -62,14 +63,27 @@ function buildHostedRoomActions(plugin: LANotePlugin, room: HostedRoom, rerender
           },
         }).open();
       } else {
-        (async () => {
+        const startSharing = async () => {
           try {
             await plugin.startSharing(room.id);
           } catch (e: any) {
             new Notice(e.message || String(e));
           }
           rerender();
-        })();
+        };
+        const warnings = getPluginSafetyWarnings(plugin.app, [room.sharedFolder]);
+        if (warnings.length > 0) {
+          new ConfirmModal(plugin.app, {
+            title: 'Review plugin settings before sharing',
+            body: 'Synced notes and files can cause other Obsidian plugins to run code on this device.',
+            items: warnings,
+            confirmText: 'Share anyway',
+            warning: true,
+            onConfirm: startSharing,
+          }).open();
+        } else {
+          void startSharing();
+        }
       }
     },
   });
