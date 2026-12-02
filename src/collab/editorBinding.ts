@@ -73,25 +73,10 @@ export function configureEditorForFile(plugin: LANotePlugin, file: TFile) {
           return;
         }
 
-        // Override hasFocus to return true whenever the active Markdown view's path matches the file path.
-        // This prevents y-codemirror from clearing cursor awareness state during focus transitions.
-        try {
-          Object.defineProperty(cm, 'hasFocus', {
-            get: () => {
-              return plugin.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path === file.path;
-            },
-            configurable: true
-          });
-        } catch (e) {
-          console.warn('[LANote] Failed to override hasFocus getter:', e);
-        }
-
         const ytext = sync.doc.getText('content');
 
-        // y-codemirror.next's own cursor broadcast only runs when real
-        // OS/window focus is present -- with two Obsidian windows open,
-        // only one ever holds that. This listener broadcasts unconditionally
-        // so the other window's cursor isn't silently dropped.
+        // Publish selection changes even in a background window.
+        // Live Preview needs CodeMirror's native focus check for table cells.
         const cursorBroadcastExtension = EditorView.updateListener.of((update) => {
           if (!update.selectionSet) return;
           const sel = update.state.selection.main;
