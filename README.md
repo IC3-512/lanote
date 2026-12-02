@@ -4,6 +4,9 @@ Real-time collaborative note editing over your local network, with a zero-knowle
 
 Documentation: [Getting Started](docs/getting-started.md) · [Relay Server](docs/server.md) · [Security model](docs/security.md) · [Supported file types](docs/file-sync.md) · [Known issues](docs/known-issues.md) · [Changelog](CHANGELOG.md)
 
+> [!WARNING]
+> **Before sharing or joining a room, review your Obsidian plugins.** Plugins such as Dataview and Templater can execute code embedded in synced Markdown on your device. You can share a folder in your existing vault. Apply the [same-vault plugin settings](docs/security.md#prevent-code-execution-in-shared-folders) on each participating device first.
+
 > **Known issues:** some sync bugs remain, e.g. files can revert after coming back online. Read [Known issues](docs/known-issues.md) before relying on LANote.
 
 ## Quick start

@@ -17,11 +17,22 @@ The relay server only ever sees ciphertext, file sizes/timestamps, opaque path t
 Anyone with the room code can read and write every file in the shared folder. A malicious peer can:
 
 - **Change or delete files.** Keep backups.
-- **Run code** through plugins that execute vault content (Templater, DataviewJS, CustomJS, Shell commands). Keep their script folders outside the shared folder and prevent inline scripts from running.
+- **Supply content that another Obsidian plugin executes.** This includes code embedded in Markdown, scripts loaded from the vault, and note data interpreted by shell automations. Review the [plugin settings below](#prevent-code-execution-in-shared-folders) before syncing.
 - **Drop harmful files** (scripts, executables, macros). Don't open files you don't trust.
 - **Fill your disk** (up to 200 MB per file).
 
 Peers can't write outside the shared folder: unsafe file names are skipped. The relay server can't read or forge files, but can drop them or serve old versions.
+
+## Prevent code execution in shared folders
+
+You can share a folder in your existing vault. Before creating or joining a room, review the following settings on every participating device. Keep Obsidian's configuration folder (`.obsidian` by default), templates, and executable files outside shared folders. Obsidian community plugins inherit the app's permissions, so code they execute can access files beyond the shared folder. [Obsidian plugin security](https://obsidian.md/help/Extending%2BObsidian/Plugin%2Bsecurity)
+
+- **In Dataview**, open **Settings → Dataview** and turn off **Enable JavaScript queries** and **Enable inline JavaScript queries**. The switches apply to the entire vault, including private notes. Regular Dataview queries can stay enabled. [Dataview settings](https://github.com/blacksmithgu/obsidian-dataview/blob/master/src/main.ts#L2176), [Dataview query documentation](https://github.com/blacksmithgu/obsidian-dataview/blob/master/docs/docs/queries/dql-js-inline.md)
+- **In Templater**, open **Settings → Templater → File Creation** and turn off **Trigger Templater on new file creation**. To keep automatic templates for private notes, leave the trigger enabled and add each shared folder to **Excluded folders**. Keep the **Template folder location**, **User scripts folder**, and any startup templates outside shared folders. Avoid manually running Templater on shared notes. [Templater settings](https://github.com/SilentVoid13/Templater/blob/master/docs/src/settings.md#file-creation)
+- **In CustomJS**, open **Settings → CustomJS** and remove shared paths from **Individual files** and **Folder**. CustomJS scans its configured folder recursively, so select a folder outside the shared folders that does not contain any of them. [CustomJS settings](https://github.com/saml-dev/obsidian-custom-js#settings)
+- **In Shell commands**, open **Settings → Shell commands → Events** and turn off **Enable events** to disable automatic triggers. To keep other automations, remove triggers for commands that act on shared notes. Review manual commands too. Keep scripts outside shared folders and treat shared note text and metadata as data. [Shell commands event settings](https://publish.obsidian.md/shellcommands/Events/Events%20-%20general%20principles)
+
+If you do not use a plugin, disable it under **Settings → Community plugins → Installed plugins**. Apply the same review to any other plugin that runs code or commands from vault content. [Managing community plugins](https://obsidian.md/help/community-plugins)
 
 ## Plugin distribution
 

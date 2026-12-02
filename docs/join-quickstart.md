@@ -6,13 +6,16 @@ For joining a room on someone else's relay. Running your own relay or hosting a 
 
 Before you start, read the [Known issues](known-issues.md).
 
+> [!WARNING]
+> **Check your vault's plugin settings before joining.** Synced notes can trigger code execution in other Obsidian plugins. Apply the [same-vault plugin settings](security.md#prevent-code-execution-in-shared-folders) before joining the room.
+
 You get from the room host:
 
 - relay-ip: `<relay-ip>`
 - room-code: `<room-code>`
 
 1. Send the room host your SSH public key, for access to the relay server.
-2. Create a new Obsidian vault or open an existing one.
+2. Open the Obsidian vault you want to use. You can choose a folder in your existing vault in step 8.
 3. Download the plugin into the vault:
    ```sh
    mkdir -p <vault>/.obsidian/plugins && cd <vault>/.obsidian/plugins

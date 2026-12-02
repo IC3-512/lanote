@@ -10,6 +10,9 @@ This walks through going from nothing to two devices live-syncing a shared folde
 - Node.js and npm, only if you're building the plugin from source (Option C below).
 - An SSH keypair and access to the relay server's host, only if you'll reach it through an SSH tunnel rather than running it locally (step 2).
 
+> [!WARNING]
+> **Review plugin settings before creating or joining a room.** Use a folder in your existing vault and apply the [same-vault plugin settings](security.md#prevent-code-execution-in-shared-folders) on every participating device. Synced notes can contain code that other Obsidian plugins run when a note is created or rendered.
+
 ## 1. Install the plugin
 
 **LANote is not published on the Obsidian Community Plugins store.** It's always a manual install, whichever way you get the build:
