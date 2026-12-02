@@ -16,6 +16,8 @@ export interface SyncSession {
   doc: Y.Doc;
   awareness: Awareness;
   provider?: WebsocketProvider;
+  // Identifies when a note can reconnect using its existing document.
+  roomRuntime?: RoomRuntime;
   // Disk-writeback listener from initializeCollab() -- doc.destroy() doesn't
   // remove Y.Text-level observers, so this must be unobserved explicitly
   // (disposeSyncSession()).
@@ -28,9 +30,6 @@ export interface SyncSession {
   // against a still-empty ytext would let a hydrated snapshot landing later
   // get CRDT-merged against that premature reconcile as an unrelated edit.
   initialized: boolean;
-  // Ungated version of the debounced room-state push, called unconditionally
-  // by disconnectGracefully() so a pending push isn't dropped once this
-  // session is already removed from activeSyncs (its own isCurrentSync()
-  // guard would otherwise no-op it here).
+  // Saves pending changes during teardown, after removal from activeSyncs.
   flushSnapshot?: () => void;
 }

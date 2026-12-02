@@ -1,7 +1,9 @@
 import { TFile, TAbstractFile, MarkdownView, Notice, debounce } from 'obsidian';
+import { createEncoder, toUint8Array, writeVarUint } from 'lib0/encoding';
 import * as Y from 'yjs';
 import { Awareness } from 'y-protocols/awareness';
-import { WebsocketProvider } from 'y-websocket';
+import { writeUpdate } from 'y-protocols/sync';
+import { messageSync, WebsocketProvider } from 'y-websocket';
 import { reconcileYText } from '../lib/reconcile';
 import { touchFileMtime } from '../lib/vaultFs';
 import { normalizeServerUrl } from '../lib/serverUrl';
@@ -12,7 +14,7 @@ import { detectFileType } from '../sync/filetypes/detectFileType';
 import type { SyncSession } from '../lib/types';
 import type LANotePlugin from '../main';
 import { findHostedOrJoinedRoomForPath, getBackgroundSyncDebouncer, syncRoom } from '../room/roomLookup';
-import { disconnectGracefully, disposeSyncSession, teardownSyncSession } from '../room/sessionTeardown';
+import { teardownSyncSession } from '../room/sessionTeardown';
 import { configureEditorForFile, detachStaleEditorBinding, leavesForPath } from './editorBinding';
 import { updateStatusBar } from './statusBar';
 
@@ -61,31 +63,36 @@ export function reconnectAll(plugin: LANotePlugin) {
   for (const timeout of plugin.retryTimeouts.values()) clearTimeout(timeout);
   plugin.retryTimeouts.clear();
 
+  const files = new Map<string, TFile>();
   plugin.app.workspace.iterateAllLeaves((leaf) => {
-    if (leaf.view instanceof MarkdownView && leaf.view.file) {
-      const path = leaf.view.file.path;
-      const sync = plugin.activeSyncs.get(path);
-      // Remove from map first so syncFile() below creates a fresh session
-      // immediately; the old one's graceful awareness-clear + disconnect
-      // happens in the background without blocking the reconnect.
-      plugin.activeSyncs.delete(path);
-      if (sync) {
-        disconnectGracefully(sync).then(() => { disposeSyncSession(sync); sync.doc.destroy(); });
-      }
-      syncFile(plugin, leaf.view.file);
-    }
+    if (leaf.view instanceof MarkdownView && leaf.view.file) files.set(leaf.view.file.path, leaf.view.file);
   });
+  for (const [path, file] of files) {
+    const sync = plugin.activeSyncs.get(path);
+    const match = findHostedOrJoinedRoomForPath(plugin, path);
+    const runtime = match && plugin.roomRuntimes.get(match.room.id);
+    if (runtime && sync?.roomRuntime === runtime && sync.provider) {
+      // Keep the editor's CRDT and any unsent edits across a socket restart.
+      sync.provider.disconnect();
+      sync.awareness.setLocalState(sync.awareness.getLocalState());
+      sync.provider.connect();
+    } else {
+      if (sync) void teardownSyncSession(plugin, path, sync);
+      void syncFile(plugin, file);
+    }
+  }
   updateStatusBar(plugin);
 }
 
 export async function syncFile(plugin: LANotePlugin, file: TFile) {
+  const path = file.path;
   // Excalidraw and Canvas are merged element-wise via the background sync
   // path, not this whole-file Y.Text session -- forcing either open via
   // "Open as Markdown" would otherwise character-diff structured JSON.
-  const fileType = detectFileType(file.path);
+  const fileType = detectFileType(path);
   if (fileType === 'excalidraw' || fileType === 'canvas') return;
 
-  const match = findHostedOrJoinedRoomForPath(plugin, file.path);
+  const match = findHostedOrJoinedRoomForPath(plugin, path);
   if (!match) return;
   const runtime = plugin.roomRuntimes.get(match.room.id);
   // Room settings exist but the runtime isn't built yet (e.g. still
@@ -95,14 +102,19 @@ export async function syncFile(plugin: LANotePlugin, file: TFile) {
   const { roomKeys, configSyncEngine } = runtime;
   const sharedFolder = match.room.sharedFolder;
 
-  if (plugin.activeSyncs.has(file.path)) {
+  if (plugin.activeSyncs.has(path)) {
     configureEditorForFile(plugin, file);
     updateStatusBar(plugin);
     return;
   }
 
-  console.log(`[LANote] Starting sync for ${file.path}`);
-  // Anchors the tombstone check in doPushSnapshot: a tombstone before this predates this session; after it means the file was renamed/deleted elsewhere while this session was live.
+  const wireRelPath = toWireRelPath(sharedFolder, path);
+  const pathToken = await derivePathToken(roomKeys.pathKey, wireRelPath);
+  if (file.path !== path || plugin.activeSyncs.has(path) || plugin.roomRuntimes.get(match.room.id) !== runtime
+    || findHostedOrJoinedRoomForPath(plugin, path)?.room.id !== match.room.id) return;
+
+  console.log(`[LANote] Starting sync for ${path}`);
+  // A deletion recorded during this session must take precedence over its snapshots.
   const sessionStartedAt = Date.now();
   const doc = new Y.Doc();
   const ytext = doc.getText('content');
@@ -114,152 +126,145 @@ export async function syncFile(plugin: LANotePlugin, file: TFile) {
     colorLight: plugin.settings.cursorColor + '33'
   });
 
-  const wireRelPath = toWireRelPath(sharedFolder, file.path);
-  const fileRoomToken = `${roomKeys.roomId}:${await derivePathToken(roomKeys.pathKey, wireRelPath)}`;
+  const fileRoomToken = `${roomKeys.roomId}:${pathToken}`;
   const serverUrl = normalizeServerUrl(plugin.settings.signalingUrl);
 
   const provider = new WebsocketProvider(serverUrl, fileRoomToken, doc, {
+    connect: false,
     awareness,
     params: { room: roomKeys.roomId },
     WebSocketPolyfill: makeEncryptingWebSocket(roomKeys) as any
   });
 
-  const sync: SyncSession = { doc, awareness, provider, undoManagers: new Set<Y.UndoManager>(), initialized: false };
-  plugin.activeSyncs.set(file.path, sync);
+  const sync: SyncSession = { doc, awareness, provider, roomRuntime: runtime, undoManagers: new Set<Y.UndoManager>(), initialized: false };
+  plugin.activeSyncs.set(path, sync);
   updateStatusBar(plugin);
 
   // Prevent duplicate initializations and wait for WebSocket sync OR offline fallback
-  let hasInitialized = false;
+  let initializing = false;
+  let resuming = false;
   // True as long as this closure's session is still the one main.ts considers
   // active for this path -- a rapid file switch can tear down/replace it while
   // we're mid-await, and we must not go on to mutate/bind a torn-down session.
-  const isCurrentSync = () => plugin.activeSyncs.get(file.path) === sync;
+  const isCurrentSync = () => file.path === path && plugin.activeSyncs.get(path) === sync;
 
   // Debounced encrypted snapshot push -- the client-side replacement for the
   // old plaintext server's own autosave, since a zero-knowledge relay never
   // sees CRDT state to persist it itself.
   const HYDRATE_ORIGIN = 'lanote-hydrate';
-  const doPushSnapshot = async () => {
-    // Pushing here would re-upload and clear another peer's tombstone for this path.
+  let snapshotPending = false;
+  const doPushSnapshot = async (final = false) => {
+    const canPush = () => file.path === path
+      && (isCurrentSync() || (final && !plugin.activeSyncs.has(path)));
+    if (!sync.initialized || !snapshotPending || !canPush()) return;
+
+    // Capture the final state before teardown destroys the doc.
+    const finalSnapshot = final ? {
+      update: Y.encodeStateAsUpdate(doc),
+      bytes: new TextEncoder().encode(ytext.toString()).buffer,
+    } : undefined;
     try {
       const tombstones = await configSyncEngine.getRemoteTombstones();
-      const deletedAt = tombstones[await derivePathToken(roomKeys.pathKey, wireRelPath)];
-      if (deletedAt !== undefined && deletedAt >= sessionStartedAt) {
-        abandonAndCloseFile(plugin, file.path);
-        return;
-      }
-      console.log(`[LANote] [diag] doPushSnapshot ${wireRelPath}: tombstone check passed (deletedAt=${deletedAt}, sessionStartedAt=${sessionStartedAt}) -> pushing`);
-    } catch (e) {
-      console.warn(`[LANote] Tombstone check failed for ${wireRelPath}, pushing anyway:`, e);
-    }
+      const deletedAt = tombstones[pathToken];
+      if (deletedAt !== undefined && deletedAt >= sessionStartedAt) return;
+      if (!canPush() || (!final && !provider.wsconnected)) return;
 
-    const update = Y.encodeStateAsUpdate(doc);
-    console.log(`[LANote] [diag] pushing room-state snapshot for ${wireRelPath}: ${update.byteLength} bytes`);
-    configSyncEngine.putRoomStateSnapshot(wireRelPath, update)
-      .catch(e => console.error(`[LANote] Snapshot push failed for ${wireRelPath}:`, e));
-    // Keep the plain file-body manifest from going stale too -- otherwise
-    // the background folder sync (syncConfig) sees local-disk-vs-manifest
-    // drift on every live edit and treats it as a genuine multi-device
-    // conflict once this file closes, needlessly re-deriving room-state.
-    const bytes = new TextEncoder().encode(ytext.toString()).buffer;
-    configSyncEngine.uploadFile(wireRelPath, bytes, Date.now())
-      .catch(e => console.error(`[LANote] File-body sync failed for ${wireRelPath}:`, e));
+      const update = finalSnapshot?.update ?? Y.encodeStateAsUpdate(doc);
+      const bytes = finalSnapshot?.bytes ?? new TextEncoder().encode(ytext.toString()).buffer;
+      snapshotPending = false;
+      // Closed notes sync from the file body, while a live session hydrates from the CRDT snapshot.
+      await Promise.all([
+        configSyncEngine.putRoomStateSnapshot(wireRelPath, update),
+        configSyncEngine.uploadFile(wireRelPath, bytes, Date.now()),
+      ]);
+    } catch (e) {
+      snapshotPending = true;
+      console.warn(`[LANote] Failed to save live state for ${wireRelPath}:`, e);
+    }
   };
   const snapshotDebouncer = debounce(() => {
-    // The session can be torn down (file switched away from) while this
-    // 3s debounce is still pending; without this guard it fires later
-    // against an already-destroyed doc and pushes a stale snapshot. The
-    // final push on a genuine teardown is instead guaranteed by
-    // sync.flushSnapshot (see disconnectGracefully()), which deliberately
-    // bypasses this same guard.
-    if (!isCurrentSync()) return;
-    doPushSnapshot();
+    if (!isCurrentSync() || !provider.wsconnected) return;
+    void doPushSnapshot();
   }, 3000, true);
-  // Bypasses isCurrentSync() on purpose -- disconnectGracefully() only ever calls this
-  // as part of this exact session's own deliberate teardown, by which point every call
-  // site has already removed it from activeSyncs, so that guard would otherwise always
-  // (wrongly) no-op it here.
-  sync.flushSnapshot = () => {
-    if (!sync.initialized) return;
-    doPushSnapshot();
-  };
-  doc.on('update', (update: Uint8Array, origin: any) => {
-    console.log(`[LANote] [diag] doc update for ${wireRelPath}: ${update.byteLength} bytes, origin=${origin === HYDRATE_ORIGIN ? 'hydrate' : typeof origin === 'string' ? origin : (origin?.constructor?.name ?? String(origin))}`);
-    if (origin !== HYDRATE_ORIGIN) snapshotDebouncer();
+  sync.flushSnapshot = () => { void doPushSnapshot(true); };
+  doc.on('update', (_update: Uint8Array, origin: unknown) => {
+    if (origin === HYDRATE_ORIGIN) return;
+    snapshotPending = true;
+    snapshotDebouncer();
   });
 
+  // An empty Y.Text can have history if a collaborator cleared the note.
+  const hasHistory = () => doc.store.clients.size > 0;
   const initializeCollab = async (viaLiveConnection: boolean) => {
-    if (hasInitialized) return;
-    hasInitialized = true;
-
-    // Give a concurrently-present live peer a brief chance to actually reply
-    // via the real Yjs sync-step1/step2 handshake (provider.synced becomes
-    // true once they do) before deciding whether we need our own hydration
-    // fallback or local-disk reconcile at all. Not needed on the offline-
-    // fallback path -- there's no live peer that could possibly answer there.
-    if (viaLiveConnection && !provider.synced) {
-      await new Promise(resolve => setTimeout(resolve, 600));
+    if (sync.initialized || initializing || !isCurrentSync()) return;
+    initializing = true;
+    try {
+      // Give a live peer a chance to supply the document before falling
+      // back to the snapshot or disk. A peer can also reply during either read.
+      if (viaLiveConnection && !provider.synced && !hasHistory()) {
+        await new Promise(resolve => setTimeout(resolve, 600));
+      }
       if (!isCurrentSync()) return;
-    }
 
-    if (!provider.synced) {
-      // No live peer answered -- hydrate from the last encrypted snapshot,
-      // then treat local disk as source of truth on top (seed if empty,
-      // merge offline edits otherwise). Skipped once a peer HAS answered:
-      // y-websocket rebroadcasts even our HYDRATE_ORIGIN-tagged updates to
-      // live peers as normal edits, so applying a separate CRDT history here
-      // would duplicate rather than deduplicate against their real reply.
-      try {
-        const snapshot = await configSyncEngine.getRoomStateSnapshot(wireRelPath);
-        if (!isCurrentSync() || provider.synced) return;
-        if (snapshot) {
-          console.log(`[LANote] [diag] applying hydrated snapshot for ${wireRelPath}: ${snapshot.byteLength} bytes`);
-          Y.applyUpdate(doc, snapshot, HYDRATE_ORIGIN);
+      if (!hasHistory()) {
+        try {
+          const snapshot = await configSyncEngine.getRoomStateSnapshot(wireRelPath);
+          if (isCurrentSync() && !hasHistory() && snapshot) Y.applyUpdate(doc, snapshot, HYDRATE_ORIGIN);
+        } catch (e) {
+          console.warn(`[LANote] Failed to hydrate room state for ${wireRelPath}:`, e);
         }
-      } catch (e) {
-        console.warn(`[LANote] Failed to hydrate room state for ${wireRelPath}:`, e);
+        if (!isCurrentSync()) return;
+        if (!hasHistory()) {
+          const currentLocalContent = await plugin.app.vault.read(file);
+          if (!isCurrentSync()) return;
+          if (!hasHistory()) reconcileYText(ytext, currentLocalContent);
+        }
       }
-      if (!isCurrentSync() || provider.synced) return;
 
-      // Only seed from disk when no snapshot was actually applied above --
-      // otherwise this would revert a real hydrated snapshot to stale disk content.
-      if (ytext.length === 0) {
-        const currentLocalContent = await plugin.app.vault.read(file);
-        if (!isCurrentSync() || provider.synced) return;
-        reconcileYText(ytext, currentLocalContent);
-      }
-    }
+      sync.initialized = true;
+      configureEditorForFile(plugin, file);
 
-    sync.initialized = true;
-    configureEditorForFile(plugin, file);
-
-    // Write remote changes back to disk if the file isn't open. Stored on the
-    // sync object so disposeSyncSession() can unobserve it on teardown --
-    // Y.Doc.destroy() does not remove Y.Text-level observers on its own.
-    const ytextObserver = (event: Y.YTextEvent, transaction: Y.Transaction) => {
-      if (!transaction.local) {
+      // Store the observer on the session so teardown can detach it.
+      sync.ytextObserver = (_event, transaction) => {
+        if (transaction.local || !isCurrentSync()) return;
         let isOpen = false;
         plugin.app.workspace.iterateAllLeaves((leaf) => {
-          if (leaf.view instanceof MarkdownView && leaf.view.file?.path === file.path) isOpen = true;
+          if (leaf.view instanceof MarkdownView && leaf.view.file?.path === path) isOpen = true;
         });
         if (!isOpen) {
           plugin.app.vault.modify(file, ytext.toString()).catch(e => console.error(e));
         }
-      }
-    };
-    sync.ytextObserver = ytextObserver;
-    ytext.observe(ytextObserver);
+      };
+      ytext.observe(sync.ytextObserver);
+    } catch (e) {
+      console.warn(`[LANote] Failed to initialize live sync for ${wireRelPath}:`, e);
+    } finally {
+      initializing = false;
+    }
   };
 
   provider.on('sync', (isSynced: boolean) => {
-    if (isSynced) initializeCollab(true);
+    if (!isSynced || !isCurrentSync()) return;
+    if (resuming && provider.ws?.readyState === WebSocket.OPEN) {
+      resuming = false;
+      // The relay cannot request our state like a Yjs server would. Send the
+      // merged document after receiving the peer's reply so it gets our edits too.
+      const encoder = createEncoder();
+      writeVarUint(encoder, messageSync);
+      writeUpdate(encoder, Y.encodeStateAsUpdate(doc));
+      provider.ws.send(toUint8Array(encoder));
+    }
+    void initializeCollab(true);
   });
 
   // ── Real connection status tracking ──
   provider.on('status', ({ status }: { status: string }) => {
+    if (!isCurrentSync()) return;
     console.log(`[LANote] Provider status for ${file.path}: ${status}`);
 
     if (status === 'connected') {
+      resuming = sync.initialized;
+      if (snapshotPending) snapshotDebouncer();
       plugin.connectionStatus = 'connected';
       // Clear any pending retry for this file
       const t = plugin.retryTimeouts.get(file.path);
@@ -268,11 +273,8 @@ export async function syncFile(plugin: LANotePlugin, file: TFile) {
       // Trigger background shared-folder sync if not already syncing
       syncRoom(plugin, match.room.id, true);
 
-      // provider.on('sync') only fires once a live peer replies -- our dumb
-      // relay never does, so it'd never fire with no one else online. Our
-      // own hydration is authoritative on its own; initializeCollab() is
-      // idempotent and merges in any later peer reply with no risk.
-      initializeCollab(true);
+      // Start hydration even when there is no peer to answer the handshake.
+      void initializeCollab(true);
     } else if (status === 'connecting') {
       plugin.connectionStatus = 'connecting';
     } else if (status === 'disconnected') {
@@ -280,10 +282,11 @@ export async function syncFile(plugin: LANotePlugin, file: TFile) {
       scheduleRetry(plugin, file, 0);
       // If we fail to connect, initialize offline immediately -- no grace
       // period here, since we're offline and no live peer could race in.
-      initializeCollab(false);
+      void initializeCollab(false);
     }
     updateStatusBar(plugin);
   });
+  provider.connect();
 }
 
 function scheduleRetry(plugin: LANotePlugin, file: TFile, attempt: number) {

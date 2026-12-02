@@ -20,6 +20,9 @@ import { isMassDeletion, splitMoves, type SurvivingFile } from './massDeletionGu
 export interface PendingDeletion {
   wireRelPath: string;
   vaultRelPath: string;
+  pathToken: string;
+  deletedAt: number;
+  localMtime: number;
 }
 
 export class ConfigSyncEngine {
@@ -102,11 +105,20 @@ export class ConfigSyncEngine {
     getActiveLivePaths: () => Set<string>,
     onActiveFileDeletedRemotely: (vaultRelPath: string) => void
   ): Promise<number> {
-    for (const { wireRelPath, vaultRelPath } of pending) {
+    if (pending.length === 0) return 0;
+    // The scan or a confirmation dialog can outlive a peer's restore.
+    // Uploading the file again clears its tombstone on the relay.
+    const tombstones = await this.transport.getRemoteTombstones();
+    let applied = 0;
+    for (const { wireRelPath, vaultRelPath, pathToken, deletedAt, localMtime } of pending) {
+      if (tombstones[pathToken] !== deletedAt) continue;
+      const stat = await this.app.vault.adapter.stat(vaultRelPath);
+      if (!stat || stat.mtime !== localMtime) continue;
       if (getActiveLivePaths().has(wireRelPath)) onActiveFileDeletedRemotely(vaultRelPath);
       await deleteLocalFile(this.app, vaultRelPath);
+      applied++;
     }
-    return pending.length;
+    return applied;
   }
 
   /** Re-uploads local copies; the upload clears the server tombstone. */
@@ -130,9 +142,8 @@ export class ConfigSyncEngine {
    * seconds and a file can go live partway through. Skipped only where both a local and
    * remote copy exist: without it, this REST scan and the live session would
    * independently read-modify-write the same room-state key, causing a runaway conflict
-   * loop instead of converging. Not applied to local-only uploads -- a live session never
-   * touches the file-body manifest, so that upload is the only way a newly created open
-   * file ever becomes visible to peers.
+   * loop instead of converging. Local-only uploads still run so a newly created open
+   * file becomes visible to peers even before the live session saves.
    * @param onActiveFileDeletedRemotely Called on a stale-deletion path that's still open locally, before it's deleted.
    * @param getPendingExclusions Paths to skip entirely this pass (queued deletes, open mass-deletion prompts).
    * @param onMassDeletionDetected Fired instead of deleting when stale-tombstoned paths look like an accidental
@@ -195,19 +206,18 @@ export class ConfigSyncEngine {
           // touched after the deletion, in which case it's a recreation.
           // Tombstones are keyed by path token (opaque to the server), not
           // wireRelPath, so the token has to be derived to look one up.
-          const deletedAt = tombstones[await derivePathToken(this.roomKeys.pathKey, wireRelPath)];
+          const pathToken = await derivePathToken(this.roomKeys.pathKey, wireRelPath);
+          const deletedAt = tombstones[pathToken];
           const isStaleDeletion = deletedAt !== undefined && local.stat.mtime <= deletedAt + 2000;
 
           if (isStaleDeletion) {
             console.log(`[LANote] [diag] syncConfig ${wireRelPath}: stale deletion (deletedAt=${deletedAt}, localMtime=${local.stat.mtime}) -> queued for deletion`);
-            pendingDeletions.push({ wireRelPath, vaultRelPath });
+            pendingDeletions.push({ wireRelPath, vaultRelPath, pathToken, deletedAt, localMtime: local.stat.mtime });
             continue;
           }
 
           console.log(`[LANote] [diag] syncConfig ${wireRelPath}: local-only, not a stale deletion (deletedAt=${deletedAt}, localMtime=${local.stat.mtime}) -> uploading`);
-          // Not skipped for activeLivePaths: a live session never touches
-          // the file-body manifest, so this upload is the only way a
-          // just-created, actively open file ever becomes visible to peers.
+          // Upload immediately so peers can find a new file before the live snapshot is saved.
           const data = await this.app.vault.adapter.readBinary(local.path);
           await this.transport.uploadFile(wireRelPath, data, local.stat.mtime);
           if (needsSyncBaseline(wireRelPath)) this.baseline.set(wireRelPath, local.stat.mtime);
